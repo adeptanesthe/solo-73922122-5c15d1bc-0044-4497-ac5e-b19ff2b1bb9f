@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from . import matching
+from . import aggregation, matching
 from .db import connect
 
 VERSION_1 = 1
@@ -101,6 +101,10 @@ def create_donation(conn, donor_id: int, project_id: int, amount: int) -> dict[s
             (donor_id, project_id, str(amount), created),
         )
         donation_id = cur.lastrowid
+        # Mark the (donor, project) combination dirty for the next aggregation.
+        aggregation.record_change(
+            conn, donor_id, project_id, "donation", amount
+        )
     return {
         "id": donation_id,
         "donor_id": donor_id,
@@ -127,7 +131,12 @@ def set_budget(conn, amount: int) -> dict[str, Any]:
 
 
 def active_weights(conn, project_ids: list[int] | None = None) -> dict[int, int]:
-    """Post-revocation weights, computed from currently active donations.
+    """Post-revocation weights computed by a FULL scan of active donations.
+
+    This is the reference oracle kept for audits and tests.  The publish hot
+    path no longer calls it: it uses the persisted incremental cache built by
+    :mod:`app.aggregation` (first refresh full-scans, later refreshes only
+    re-read changed donor-project combinations).
 
     Donations of the same donor to the same project are summed first, then
     converted to floor(sqrt(total * 10^6)); the weight is the sum of products
@@ -175,6 +184,13 @@ def publish(conn) -> dict[str, Any]:
     Version 1 spends the full budget across every project. Later versions
     require a pending revocation, spend only what has not been paid out yet,
     and allocate only to projects that have never received a receipt.
+
+    The donation weights come from the persisted incremental aggregation: the
+    cache is refreshed inside this same ``BEGIN IMMEDIATE`` transaction, so
+    the allocation is computed from the effective donations, receipts and
+    budget at the moment the new version takes effect.  Any failure before the
+    commit rolls the whole transaction back -- the previous open publication
+    and every ``suspended`` flag are preserved.
     """
     with write_txn(conn):
         budget_raw = _get_setting(conn, "budget")
@@ -199,8 +215,25 @@ def publish(conn) -> dict[str, Any]:
             raise DomainError("ledger_inconsistent", "paid receipts exceed budget", 500)
 
         eligible = _eligible_projects(conn, next_version)
-        weights = active_weights(conn, eligible)
-        allocations, retained = matching.allocate(weights, available)
+
+        # Refresh the materialised aggregation (full scan on first use / for an
+        # old ledger; combo-scoped incremental refresh afterwards) and read the
+        # weights from the cache.  Everything below is in the same write
+        # transaction, so mutations that committed before this publish is
+        # serialised are all visible and no concurrent writer can slip in.
+        try:
+            agg_info = aggregation.refresh(conn)
+            weights = aggregation.weights_for_projects(conn, eligible)
+            allocations, retained = matching.allocate(weights, available)
+        except DomainError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - recalc must not half-apply
+            raise DomainError(
+                "recalculation_failed",
+                f"recalculation did not take effect; previous publication and "
+                f"suspended state kept: {exc}",
+                status=500,
+            ) from exc
         total_weight = sum(weights.values())
 
         created = now_iso()
@@ -235,7 +268,14 @@ def publish(conn) -> dict[str, Any]:
         conn.execute("UPDATE projects SET suspended = 0")
         _set_setting(conn, "pending_recalc", "0")
 
-    return get_publication(conn, next_version)
+    body = get_publication(conn, next_version)
+    body["aggregation"] = agg_info
+    return body
+
+
+def aggregation_stats(conn) -> dict[str, Any]:
+    """Incremental-aggregation cache state and recent refresh runs."""
+    return aggregation.stats(conn)
 
 
 # --------------------------------------------------------------------------- #
@@ -269,6 +309,15 @@ def revoke_donation(conn, donation_id: int) -> dict[str, Any]:
         )
         conn.execute(
             "UPDATE projects SET suspended = 1 WHERE id = ?", (donation["project_id"],)
+        )
+        # The revoked (donor, project) combination must be re-read by the next
+        # incremental aggregation.
+        aggregation.record_change(
+            conn,
+            donation["donor_id"],
+            donation["project_id"],
+            "revocation",
+            donation["amount"],
         )
         pending = int(_get_setting(conn, "pending_recalc") or "0") + 1
         _set_setting(conn, "pending_recalc", str(pending))
@@ -522,6 +571,7 @@ def finance_state(conn) -> dict[str, Any]:
         row["id"]
         for row in conn.execute("SELECT id FROM projects WHERE suspended = 1 ORDER BY id")
     ]
+    agg = aggregation.stats(conn)
     return {
         "budget": budget,
         "paid": paid,
@@ -531,6 +581,16 @@ def finance_state(conn) -> dict[str, Any]:
         "pending_revocations": pending,
         "recalculation_active": pending > 0,
         "suspended_projects": suspended,
+        "aggregation": {
+            "ready": agg["ready"],
+            "checkpoint": agg["checkpoint"],
+            "changes_pending": agg["changes_pending"],
+            "combo_count": agg["combo_count"],
+            "project_weight_count": agg["project_weight_count"],
+            "full_scans": agg["full_scans"],
+            "incremental_runs": agg["incremental_runs"],
+            "last_run": agg["last_run"],
+        },
     }
 
 

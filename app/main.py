@@ -135,6 +135,12 @@ def publication(version: int) -> dict[str, Any]:
     return _handle(lambda conn: service.get_publication(conn, version))
 
 
+@app.get("/aggregation/stats")
+def aggregation_stats() -> dict[str, Any]:
+    """Incremental aggregation cache state, checkpoint and recent refresh runs."""
+    return _handle(service.aggregation_stats)
+
+
 @app.post("/projects/{project_id}/claim")
 def claim(project_id: int, body: ClaimBody) -> JSONResponse:
     receipt, replayed = _handle(

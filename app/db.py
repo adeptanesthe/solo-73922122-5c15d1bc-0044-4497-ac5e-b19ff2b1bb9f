@@ -67,6 +67,45 @@ CREATE TABLE IF NOT EXISTS receipts (
     created_at TEXT NOT NULL,
     UNIQUE (project_id, version)
 );
+
+-- Incremental aggregation cache (see app/aggregation.py).  These tables are
+-- purely additive: a ledger created by the previous version opens unchanged,
+-- and the first refresh bootstraps them from the donation detail.
+CREATE TABLE IF NOT EXISTS agg_changes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    donor_id   INTEGER NOT NULL,
+    project_id INTEGER NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('donation', 'revocation')),
+    amount     TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agg_changes_id ON agg_changes(id);
+
+CREATE TABLE IF NOT EXISTS agg_combo_totals (
+    project_id INTEGER NOT NULL,
+    donor_id   INTEGER NOT NULL,
+    total      TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, donor_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS agg_project_weights (
+    project_id    INTEGER PRIMARY KEY,
+    weight        TEXT NOT NULL,
+    donor_count   INTEGER NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agg_runs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind                TEXT NOT NULL CHECK (kind IN ('full', 'incremental')),
+    changes_applied     INTEGER NOT NULL DEFAULT 0,
+    combos_reread       INTEGER NOT NULL DEFAULT 0,
+    detail_rows_reread  INTEGER NOT NULL DEFAULT 0,
+    combos              TEXT NOT NULL DEFAULT '[]',
+    duration_ms         INTEGER NOT NULL DEFAULT 0,
+    created_at          TEXT NOT NULL
+);
 """
 
 
